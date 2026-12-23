@@ -405,13 +405,17 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
 
     let completed = runs_completed.load(Ordering::Relaxed).min(max_runs);
     let steps = total_steps.load(Ordering::Relaxed);
+    let captured_failure = captured.lock().unwrap().take();
     if let Some(panic_msg) = engine_panic.lock().unwrap().take() {
-        anyhow::bail!(
-            "exploration engine panicked after {completed} completed run(s), {steps} step(s): {panic_msg}"
-        );
+        if captured_failure.is_none() {
+            anyhow::bail!(
+                "exploration engine panicked after {completed} completed run(s), {steps} step(s): {panic_msg}"
+            );
+        } else if cfg.verbose {
+            eprintln!("  [warn] shrinker panicked after capturing failure: {panic_msg}");
+        }
     }
 
-    let captured_failure = captured.lock().unwrap().take();
     if captured_failure.is_none() && completed == 0 {
         anyhow::bail!(
             "exploration completed 0 run(s) ({steps} step(s)); all sessions failed to connect or were rejected"
@@ -1131,6 +1135,65 @@ fn check_replay_tool_allowed(
     Ok(())
 }
 
+fn validate_replay_spec_requirements(expected_property: &str, spec: &CompiledSpec) -> Result<()> {
+    let missing = if expected_property.starts_with("rule:") {
+        spec.rules.is_empty()
+    } else if expected_property.starts_with("transition:") {
+        spec.transitions.is_empty()
+    } else if expected_property.starts_with("probe:") {
+        spec.probes.is_empty()
+    } else if expected_property.starts_with("init:") {
+        spec.init.is_empty()
+    } else {
+        false
+    };
+    if missing {
+        anyhow::bail!(
+            "trace expects violation '{expected_property}' from a custom spec, but no matching --rules / --spec was loaded"
+        );
+    }
+    Ok(())
+}
+
+fn validate_replay_spec_tool_filters(spec: &CompiledSpec, cfg: &RunConfig) -> Result<()> {
+    for step in &spec.init {
+        if !cfg.only_tools.is_empty() && !cfg.only_tools.contains(&step.tool) {
+            anyhow::bail!(
+                "replay refused init '{}': tool '{}' is excluded by --only",
+                step.name,
+                step.tool
+            );
+        }
+        if cfg.exclude_tools.contains(&step.tool) {
+            anyhow::bail!(
+                "replay refused init '{}': tool '{}' is excluded by --exclude",
+                step.name,
+                step.tool
+            );
+        }
+    }
+    for probe in &spec.probes {
+        if matches!(probe.after, CompiledProbeAfter::Never) {
+            continue;
+        }
+        if !cfg.only_tools.is_empty() && !cfg.only_tools.contains(&probe.tool) {
+            anyhow::bail!(
+                "replay refused probe '{}': tool '{}' is excluded by --only",
+                probe.name,
+                probe.tool
+            );
+        }
+        if cfg.exclude_tools.contains(&probe.tool) {
+            anyhow::bail!(
+                "replay refused probe '{}': tool '{}' is excluded by --exclude",
+                probe.name,
+                probe.tool
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Replay a previously saved counterexample trace and verify whether it reproduces
 /// the exact violation recorded in the trace.
 pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<ReplayOutcome> {
@@ -1139,6 +1202,9 @@ pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<ReplayOutcome>
         .with_context(|| format!("failed reading trace {}", path.display()))?;
     let saved: SavedTrace = serde_json::from_str(&raw)
         .with_context(|| format!("failed parsing trace JSON {}", path.display()))?;
+
+    validate_replay_spec_requirements(&saved.violation.property, &compiled_spec)?;
+    validate_replay_spec_tool_filters(&compiled_spec, cfg)?;
 
     let mut client = McpClient::connect(&cfg.target, cfg.timeout).await?;
     let (discovery, _) = client.initialize_and_discover().await?;
@@ -1179,7 +1245,8 @@ pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<ReplayOutcome>
             })
         };
     }
-    for (orig_bindings, live_bindings) in saved.init_produced.iter().zip(init_res.produced.iter()) {
+    for (idx, orig_bindings) in saved.init_produced.iter().enumerate() {
+        let live_bindings = init_res.produced.get(idx).map(Vec::as_slice).unwrap_or(&[]);
         extend_substitutions_tracked(&mut subs, &mut unresolved, orig_bindings, live_bindings);
     }
 

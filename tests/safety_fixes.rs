@@ -352,7 +352,7 @@ async fn replay_detects_violation_property_mismatch() {
     // Server returns HTTP 500 on write_tool, which triggers `no_http_5xx`.
     let url = spawn_recording_server(Arc::clone(&executed), Some("write_tool"), false).await;
 
-    // Saved trace expected a DIFFERENT property (`rule:my-custom-rule`).
+    // Saved trace expected a DIFFERENT built-in property (`output_schema_conformance`).
     let trace = SavedTrace {
         target: Target::Http {
             url: url.clone(),
@@ -361,8 +361,8 @@ async fn replay_detects_violation_property_mismatch() {
         },
         seed: 1,
         violation: Violation {
-            property: "rule:my-custom-rule".to_string(),
-            message: "expected custom rule failure".to_string(),
+            property: "output_schema_conformance".to_string(),
+            message: "expected schema failure".to_string(),
         },
         original_steps: 1,
         actions: vec![Action::CallTool {
@@ -388,10 +388,93 @@ async fn replay_detects_violation_property_mismatch() {
             actual,
         } => {
             assert_eq!(step, 1);
-            assert_eq!(expected_property, "rule:my-custom-rule");
+            assert_eq!(expected_property, "output_schema_conformance");
             assert_eq!(actual.property, "no_http_5xx");
         }
         other => panic!("expected ReplayOutcome::Mismatch, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn replay_refuses_rule_trace_without_rules_loaded() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let url = spawn_recording_server(Arc::clone(&executed), None, false).await;
+
+    let trace = SavedTrace {
+        target: Target::Http {
+            url: url.clone(),
+            headers: vec![],
+            insecure: false,
+        },
+        seed: 1,
+        violation: Violation {
+            property: "rule:my-custom-rule".to_string(),
+            message: "expected custom rule failure".to_string(),
+        },
+        original_steps: 1,
+        actions: vec![Action::CallTool {
+            name: "read_tool".to_string(),
+            arguments: json!({}),
+            input_kind: InputKind::Valid,
+        }],
+        init_produced: vec![],
+        step_produced: vec![],
+    };
+
+    let tmp = std::env::temp_dir().join("blofeld_test_replay_missing_rules.json");
+    save_trace(&tmp, &trace).unwrap();
+
+    let cfg = base_cfg(url);
+    let err = replay_trace(&cfg, &tmp).await.unwrap_err();
+    let _ = std::fs::remove_file(&tmp);
+    assert!(
+        err.to_string().contains("--rules"),
+        "expected error mentioning --rules, got: {err}"
+    );
+    assert!(executed.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn replay_detects_unresolved_init_binding_when_init_not_run() {
+    let executed = Arc::new(Mutex::new(Vec::new()));
+    let url = spawn_recording_server(Arc::clone(&executed), None, false).await;
+
+    let trace = SavedTrace {
+        target: Target::Http {
+            url: url.clone(),
+            headers: vec![],
+            insecure: false,
+        },
+        seed: 1,
+        violation: Violation {
+            property: "no_http_5xx".to_string(),
+            message: "HTTP 500".to_string(),
+        },
+        original_steps: 1,
+        actions: vec![Action::CallTool {
+            name: "write_tool".to_string(),
+            arguments: json!({ "id": "init-id-777" }),
+            input_kind: InputKind::Valid,
+        }],
+        init_produced: vec![vec![("id".to_string(), json!("init-id-777"))]],
+        step_produced: vec![vec![]],
+    };
+
+    let tmp = std::env::temp_dir().join("blofeld_test_replay_unresolved_init.json");
+    save_trace(&tmp, &trace).unwrap();
+
+    let cfg = base_cfg(url);
+    let outcome = replay_trace(&cfg, &tmp).await.unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    match outcome {
+        ReplayOutcome::Unreliable { unresolved_values } => {
+            assert!(
+                unresolved_values.iter().any(|v| v.contains("init-id-777")),
+                "expected init-id-777 in unresolved_values, got: {unresolved_values:?}"
+            );
+        }
+        other => panic!("expected ReplayOutcome::Unreliable, got: {other:?}"),
     }
 }
 

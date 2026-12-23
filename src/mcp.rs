@@ -64,14 +64,14 @@ fn redact_url(raw: &str) -> String {
         return raw.to_string();
     };
     if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("<REDACTED>"));
+        let _ = parsed.set_password(Some("REDACTED"));
     }
     if parsed.query().is_some() {
         let pairs: Vec<(String, String)> = parsed
             .query_pairs()
             .map(|(k, v)| {
                 if is_sensitive_query_param(&k) {
-                    (k.into_owned(), "<REDACTED>".to_string())
+                    (k.into_owned(), "REDACTED".to_string())
                 } else {
                     (k.into_owned(), v.into_owned())
                 }
@@ -80,6 +80,15 @@ fn redact_url(raw: &str) -> String {
         parsed.query_pairs_mut().clear().extend_pairs(pairs);
     }
     parsed.to_string()
+}
+
+fn redact_header_arg(val: &str) -> String {
+    if let Some((k, _)) = val.split_once(':').or_else(|| val.split_once('='))
+        && is_sensitive_name(k.trim())
+    {
+        return format!("{}: <REDACTED>", k.trim());
+    }
+    val.to_string()
 }
 
 fn redact_stdio_command(command: &[String]) -> Vec<String> {
@@ -95,20 +104,27 @@ fn redact_stdio_command(command: &[String]) -> Vec<String> {
         }
         if next_is_header {
             next_is_header = false;
-            if let Some((k, _)) = arg.split_once(':').or_else(|| arg.split_once('=')) {
-                if is_sensitive_name(k.trim()) {
-                    out.push(format!("{}: <REDACTED>", k.trim()));
-                    continue;
-                }
-            }
-            out.push(arg.clone());
+            out.push(redact_header_arg(arg));
             continue;
         }
 
-        if let Some((lhs, _rhs)) = arg.split_once('=') {
+        if arg.starts_with("http://") || arg.starts_with("https://") {
+            out.push(redact_url(arg));
+            continue;
+        }
+
+        if let Some((lhs, rhs)) = arg.split_once('=') {
+            if lhs == "-H" || lhs == "--header" {
+                out.push(format!("{lhs}={}", redact_header_arg(rhs)));
+                continue;
+            }
             let key = lhs.trim_start_matches('-');
             if is_sensitive_name(key) {
                 out.push(format!("{lhs}=<REDACTED>"));
+                continue;
+            }
+            if rhs.starts_with("http://") || rhs.starts_with("https://") {
+                out.push(format!("{lhs}={}", redact_url(rhs)));
                 continue;
             }
         }
@@ -889,6 +905,10 @@ mod tests {
                 assert!(!url.contains("k456"), "url api_key leaked: {url}");
                 assert!(!url.contains("c789"), "url code leaked: {url}");
                 assert!(!url.contains("s000"), "url secret leaked: {url}");
+                assert!(
+                    url.contains("token=REDACTED"),
+                    "expected unencoded REDACTED in query: {url}"
+                );
                 assert!(url.contains("mode=fast"), "safe query param lost: {url}");
                 let hdr_map: std::collections::HashMap<_, _> = headers.into_iter().collect();
                 assert_eq!(
@@ -914,6 +934,8 @@ mod tests {
                 "--token".to_string(),
                 "secret-tok".to_string(),
                 "--api-key=secret-key".to_string(),
+                "--header=Authorization: Bearer hdr-secret".to_string(),
+                "https://alice:urlpass@example.com/mcp?token=urltok&mode=ok".to_string(),
                 "API_SECRET=topsecret".to_string(),
                 "--port".to_string(),
                 "8080".to_string(),
@@ -929,6 +951,14 @@ mod tests {
                 assert!(
                     !joined.contains("secret-key"),
                     "stdio --api-key leaked: {joined}"
+                );
+                assert!(
+                    !joined.contains("hdr-secret"),
+                    "stdio --header=Authorization leaked: {joined}"
+                );
+                assert!(
+                    !joined.contains("urlpass") && !joined.contains("urltok"),
+                    "stdio URL secret leaked: {joined}"
                 );
                 assert!(
                     !joined.contains("topsecret"),
