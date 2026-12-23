@@ -9,27 +9,41 @@ Blofeld is a Rust property-based testing CLI for MCP servers powered by Hegel (`
 
 Run `blofeld --help` for the complete flag list.
 
+## Safety rules
+
+- **Never point `blofeld` at a production server or real user/customer data.** Only fuzz a disposable local dev server or an isolated sandbox instance with synthetic data.
+- **Default to `--read-only` on your first run.** Require an explicit choice (and confirmation that the target is disposable) before running any campaign that omits `--read-only` and invokes mutating/write tools.
+- **Keep auth tokens and trace files out of the repo root.** Store them in a gitignored scratch directory (for example `.blofeld/` or `/tmp/blofeld/`), and verify with `git check-ignore -q <dir>` before writing files there so credentials or traces are never accidentally committed.
+
 ## Workflow
 
 1. **Ensure `blofeld` is available.** Check `which blofeld`; if missing, install from crates.io (`cargo install blofeld`) or from a local checkout (`cargo build --release`). Done when `blofeld --help` exits 0.
-2. **Prepare an isolated target and auth.**
-   - Prefer an isolated local server with ephemeral state so write/mutating tools can be fuzzed freely. Against staging or shared environments, pass `--read-only` (restricts calls to tools with `readOnlyHint: true`) or `--only <tool>`.
+2. **Prepare an isolated target, scratch folder, and auth.**
+   - Use your own disposable local or sandbox server's URL and port (substitute `<MCP_URL>`, e.g. `http://localhost:<PORT>/mcp` or `https://localhost:<PORT>/mcp`). Never target production.
+   - Create a gitignored scratch directory (e.g. `mkdir -p .blofeld` and confirm `git check-ignore -q .blofeld`, or use `/tmp/blofeld`) for token and trace files.
    - For local self-signed HTTPS (such as `wrangler dev --local-protocol https`), pass `-k`.
-   - If `initialize` returns HTTP `401`, read the printed `WWW-Authenticate` / `resource_metadata` hint, obtain a bearer token using the project's own login helper or OAuth flow, and pass it via `--token-file <path>` or `BLOFELD_TOKEN`.
-   - Done when a 1-step smoke check (`--runs 1 --steps 5`) connects and prints discovered tools.
+   - If `initialize` returns HTTP `401`, read the printed `WWW-Authenticate` / `resource_metadata` hint, obtain a bearer token using the project's own login helper or OAuth flow, and pass it via `--token-file .blofeld/auth.json` or `BLOFELD_TOKEN`.
+   - Done when a read-only smoke check (`--read-only --runs 1 --steps 5`) connects and prints discovered tools.
 3. **Run an exploration campaign.**
+   Start with `--read-only` by default:
    ```sh
-   blofeld https://localhost:8787/mcp -k --token-file auth.json \
-     --time-limit 2m --save-trace blofeld.trace.json
+   blofeld <MCP_URL> --read-only --token-file .blofeld/auth.json \
+     --time-limit 2m --save-trace .blofeld/trace.json
    ```
-   Or budget by run count (`--runs 15 --steps 40`). Pass `-v` when inspecting live tool calls and latencies, or `--rules rules.yaml` / `--spec spec.yaml` to enforce project-specific invariants and stateful specs. Done when the campaign either exits `0` (`PASS`) or exits `1` (`FAIL`) with a shrunk counterexample and saved trace.
+   Only after confirming the target is a disposable local/sandbox instance and explicitly choosing to fuzz writes, omit `--read-only` (optionally scoping with `--only <tool>` or `--exclude <tool>`):
+   ```sh
+   blofeld <MCP_URL> --token-file .blofeld/auth.json \
+     --rules rules.yaml --time-limit 2m --save-trace .blofeld/trace.json
+   ```
+   Or budget by run count (`--runs 15 --steps 40`). Pass `-v` when inspecting live tool calls and latencies, `-k` for local self-signed TLS, or `--rules rules.yaml` / `--spec spec.yaml` to enforce project-specific invariants and stateful specs. Done when the campaign either exits `0` (`PASS`) or exits `1` (`FAIL`) with a shrunk counterexample and saved trace.
 4. **Confirm the failure replays red.**
+   Pass the **same `--rules` / `--spec` file** (and any tool filters such as `--read-only`) that were used when recording the trace—without `--rules`, a `rule:*`, `transition:*`, `probe:*`, or `init:*` failure will not be checked and could replay as `PASS`:
    ```sh
-   blofeld https://localhost:8787/mcp -k --token-file auth.json \
-     --replay blofeld.trace.json
+   blofeld <MCP_URL> --token-file .blofeld/auth.json \
+     --rules rules.yaml --replay .blofeld/trace.json
    ```
-   Always verify the saved trace reproduces the same property failure before editing server code.
-5. **Fix and verify.** Fix the server bug, re-run `--replay blofeld.trace.json` until it exits `0`, and then run a fresh campaign (`--runs 20 --steps 50`) with a new seed to verify no follow-on failures remain.
+   Always verify the saved trace reproduces the same property failure (not a `MISMATCH` or `UNRELIABLE` result) before editing server code.
+5. **Fix and verify.** Fix the server bug, re-run `--replay .blofeld/trace.json` (with the same `--rules` / `--spec`) until it exits `0`, and then run a fresh campaign (`--runs 20 --steps 50`) with a new seed to verify no follow-on failures remain.
 6. **Report results.** State the target URL/command, tool count discovered, runs and steps executed, seed, and for any failure: the violated property, shrunk step count (vs original), minimal call sequence, and replay command.
 
 ## Reference
@@ -39,7 +53,11 @@ Run `blofeld --help` for the complete flag list.
 - `--token-file <path>` accepts either a raw text token or a JSON auth file containing `accessToken`, `access_token`, or `token` (such as OAuth login script outputs).
 - `BLOFELD_TOKEN` sets `Authorization: Bearer <token>` without placing secrets in CLI arguments or shell history.
 - `--token <token>` and `-H "Key: Value"` are also supported for direct invocation and custom headers.
-- `--save-trace` automatically replaces `Authorization`, `Cookie`, `X-Api-Key`, and `*token*`/`*secret*` header values with `<REDACTED>`. Supply live auth flags again when running `--replay`.
+- `--save-trace` automatically redacts:
+  - Credential-bearing HTTP headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Api-Key`, and any header whose name contains `auth`, `cookie`, `token`, `secret`, `key`, `password`, `passwd`, `credential`, `session`, `bearer`, or `jwt`).
+  - URL userinfo passwords (`https://user:<REDACTED>@...`) and sensitive URL query parameters (`token`, `key`, `code`, `*_code`, `secret`, `auth`, `password`, `sig`, `signature`, etc.).
+  - Stdio command arguments carrying secrets (flags/env assignments like `--token <val>`, `--api-key=<val>`, `API_SECRET=<val>`, and sensitive `-H`/`--header` values).
+- **Not redacted:** saved tool call arguments (`actions`) and harvested response bindings (`init_produced` / `step_produced`) are persisted as-is because `--replay` needs them to reproduce and remap session IDs. Treat saved traces as potentially sensitive and keep them in a gitignored scratch folder. Supply live auth flags again when running `--replay`.
 
 ### How exploration chains state
 

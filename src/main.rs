@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 use anyhow::{Result, anyhow};
-use blofeld::explorer::{RunConfig, SavedTrace, explore, parse_duration, replay_trace, save_trace};
+use blofeld::explorer::{
+    ReplayOutcome, RunConfig, SavedTrace, explore, parse_duration, replay_trace, save_trace,
+};
 use blofeld::mcp::{Target, parse_token_str};
 use blofeld::properties::RuleSet;
 use clap::Parser;
@@ -163,14 +165,33 @@ async fn run() -> Result<ExitCode> {
     if let Some(replay_path) = &cli.replay {
         println!("Replaying trace {}…", replay_path.display());
         return match replay_trace(&cfg, replay_path).await? {
-            Some((step, violation)) => {
+            ReplayOutcome::Reproduced { step, violation } => {
                 println!(
                     "FAIL at step {step} [{}]: {}",
                     violation.property, violation.message
                 );
                 Ok(ExitCode::from(1))
             }
-            None => {
+            ReplayOutcome::Mismatch {
+                step,
+                expected_property,
+                actual,
+            } => {
+                println!(
+                    "MISMATCH at step {step}: expected saved property '{expected_property}', but got '{}': {}",
+                    actual.property, actual.message
+                );
+                Ok(ExitCode::from(2))
+            }
+            ReplayOutcome::Unreliable { unresolved_values } => {
+                println!(
+                    "UNRELIABLE — replay completed with no violations, but {} saved response ID(s) could not be remapped and were sent verbatim: {}",
+                    unresolved_values.len(),
+                    unresolved_values.join(", ")
+                );
+                Ok(ExitCode::from(2))
+            }
+            ReplayOutcome::Passed => {
                 println!("PASS — replayed trace completed with no violations.");
                 Ok(ExitCode::SUCCESS)
             }
@@ -194,9 +215,12 @@ async fn run() -> Result<ExitCode> {
         }
         Some(fail) => {
             println!(
-                "FAIL  property '{}' violated on run {} (seed={})",
+                "FAIL  property '{}' violated on run {} ({} run(s), {} step(s) in {:.2?}, seed={})",
                 fail.violation.property,
                 fail.run_index + 1,
+                summary.runs_completed,
+                summary.total_steps,
+                summary.elapsed,
                 fail.seed
             );
             println!("      {}", fail.violation.message);

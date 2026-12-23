@@ -122,6 +122,23 @@ pub struct FailureReport {
 }
 
 #[derive(Debug, Clone)]
+pub enum ReplayOutcome {
+    /// Replayed trace reproduced the exact violation saved in the trace.
+    Reproduced { step: usize, violation: Violation },
+    /// Replayed trace hit a different violation than the one saved in the trace.
+    Mismatch {
+        step: usize,
+        expected_property: String,
+        actual: Violation,
+    },
+    /// Replayed trace completed with no violations, but one or more saved response
+    /// bindings could not be remapped and were still referenced verbatim.
+    Unreliable { unresolved_values: Vec<String> },
+    /// Replayed trace completed with no violations.
+    Passed,
+}
+
+#[derive(Debug, Clone)]
 pub struct ExplorationSummary {
     pub discovered_tools: usize,
     pub discovered_resources: usize,
@@ -222,9 +239,11 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
 
     let deadline = cfg.time_limit.map(|limit| started + limit);
     let max_runs = cfg.runs.unwrap_or(usize::MAX);
-    let runs_counter = Arc::new(AtomicUsize::new(0));
+    let runs_attempted = Arc::new(AtomicUsize::new(0));
+    let runs_completed = Arc::new(AtomicUsize::new(0));
     let total_steps = Arc::new(AtomicUsize::new(0));
     let captured: Arc<Mutex<Option<CapturedFailure>>> = Arc::new(Mutex::new(None));
+    let engine_panic: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let mut phases = vec![Phase::Generate, Phase::Target];
     if cfg.shrink && !cfg.antithesis_mode {
@@ -232,10 +251,10 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
     }
 
     let mut batch_idx: u64 = 0;
-    while runs_counter.load(Ordering::Relaxed) < max_runs
+    while runs_attempted.load(Ordering::Relaxed) < max_runs
         && deadline.is_none_or(|d| Instant::now() < d)
     {
-        let remaining = max_runs.saturating_sub(runs_counter.load(Ordering::Relaxed));
+        let remaining = max_runs.saturating_sub(runs_attempted.load(Ordering::Relaxed));
         if remaining == 0 {
             break;
         }
@@ -252,9 +271,12 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
         batch_idx += 1;
 
         let handle = Handle::current();
-        let runs_for_hegel = Arc::clone(&runs_counter);
+        let attempted_for_hegel = Arc::clone(&runs_attempted);
+        let completed_for_hegel = Arc::clone(&runs_completed);
         let steps_for_hegel = Arc::clone(&total_steps);
         let captured_for_hegel = Arc::clone(&captured);
+        let captured_for_panic = Arc::clone(&captured);
+        let panic_for_hegel = Arc::clone(&engine_panic);
         let cfg_for_hegel = cfg.clone();
         let spec_for_hegel = compiled_spec.clone();
 
@@ -276,7 +298,7 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
         // Run Hegel's native Hypothesis engine (libhegel) on a blocking worker thread,
         // driving async MCP I/O through the Tokio runtime handle.
         tokio::task::spawn_blocking(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| {
+            let res = catch_unwind(AssertUnwindSafe(|| {
                 Hegel::new(move |tc: TestCase| {
                     // If time limit expired and we aren't actively shrinking a found failure,
                     // return immediately so this batch finishes promptly without failing.
@@ -286,7 +308,7 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
                         return;
                     }
 
-                    let run_idx = runs_for_hegel.fetch_add(1, Ordering::Relaxed);
+                    let run_idx = attempted_for_hegel.fetch_add(1, Ordering::Relaxed);
                     let shrinking = captured_for_hegel.lock().unwrap().is_some();
                     let step_deadline = if shrinking { None } else { deadline };
                     let res = handle.block_on(run_single_episode(
@@ -299,8 +321,11 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
                     ));
 
                     match res {
-                        Ok(None) => {}
+                        Ok(None) => {
+                            completed_for_hegel.fetch_add(1, Ordering::Relaxed);
+                        }
                         Ok(Some((violation, init_produced, entries, failing_response))) => {
+                            completed_for_hegel.fetch_add(1, Ordering::Relaxed);
                             let serialized_key: String = entries
                                 .iter()
                                 .map(|e| serde_json::to_string(&e.action).unwrap_or_default())
@@ -355,16 +380,47 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
                 .settings(settings)
                 .run();
             }));
+            if let Err(payload) = res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_string()
+                };
+                let is_expected_blofeld_panic =
+                    captured_for_panic.lock().unwrap().is_some() && msg.starts_with("blofeld:");
+                if !is_expected_blofeld_panic {
+                    *panic_for_hegel.lock().unwrap() = Some(msg);
+                }
+            }
         })
         .await
         .context("hegel exploration task panicked")?;
 
-        if captured.lock().unwrap().is_some() {
+        if captured.lock().unwrap().is_some() || engine_panic.lock().unwrap().is_some() {
             break;
         }
     }
 
+    let completed = runs_completed.load(Ordering::Relaxed).min(max_runs);
+    let steps = total_steps.load(Ordering::Relaxed);
     let captured_failure = captured.lock().unwrap().take();
+    if let Some(panic_msg) = engine_panic.lock().unwrap().take() {
+        if captured_failure.is_none() {
+            anyhow::bail!(
+                "exploration engine panicked after {completed} completed run(s), {steps} step(s): {panic_msg}"
+            );
+        } else if cfg.verbose {
+            eprintln!("  [warn] shrinker panicked after capturing failure: {panic_msg}");
+        }
+    }
+
+    if captured_failure.is_none() && completed == 0 {
+        anyhow::bail!(
+            "exploration completed 0 run(s) ({steps} step(s)); all sessions failed to connect or were rejected"
+        );
+    }
     let failure = match captured_failure {
         None => None,
         Some(fail) => {
@@ -413,8 +469,8 @@ pub async fn explore(cfg: &RunConfig) -> Result<ExplorationSummary> {
         discovered_tools: initial_discovery.tools.len(),
         discovered_resources: initial_discovery.resources.len(),
         discovered_prompts: initial_discovery.prompts.len(),
-        runs_completed: runs_counter.load(Ordering::Relaxed).min(max_runs),
-        total_steps: total_steps.load(Ordering::Relaxed),
+        runs_completed: completed,
+        total_steps: steps,
         elapsed: started.elapsed(),
         failure,
     })
@@ -1022,29 +1078,176 @@ fn apply_substitutions(action: &Action, subs: &[(Value, Value)]) -> Action {
     }
 }
 
-/// Replay a previously saved counterexample trace and return the first violation if any.
-pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<Option<(usize, Violation)>> {
+fn value_contains_target(haystack: &Value, needle: &Value) -> bool {
+    if haystack == needle {
+        return true;
+    }
+    match haystack {
+        Value::Array(arr) => arr.iter().any(|v| value_contains_target(v, needle)),
+        Value::Object(map) => map.values().any(|v| value_contains_target(v, needle)),
+        _ => false,
+    }
+}
+
+fn extend_substitutions_tracked(
+    subs: &mut Vec<(Value, Value)>,
+    unresolved: &mut Vec<Value>,
+    orig_bindings: &[(String, Value)],
+    live_bindings: &[(String, Value)],
+) {
+    for (path, orig_val) in orig_bindings {
+        if let Some((_, live_val)) = live_bindings.iter().find(|(p, _)| p == path) {
+            if orig_val != live_val {
+                subs.push((orig_val.clone(), live_val.clone()));
+            }
+        } else if !unresolved.contains(orig_val) {
+            unresolved.push(orig_val.clone());
+        }
+    }
+}
+
+fn check_replay_tool_allowed(
+    action: &Action,
+    step_num: usize,
+    discovery: &Discovery,
+    active_tools: &[ToolDef],
+    cfg: &RunConfig,
+) -> Result<()> {
+    let Action::CallTool { name, .. } = action else {
+        return Ok(());
+    };
+    if cfg.read_only && !is_tool_read_only(discovery, name) {
+        anyhow::bail!(
+            "replay refused step {step_num}: tool '{name}' is excluded by --read-only (missing readOnlyHint: true)"
+        );
+    }
+    if !cfg.only_tools.is_empty() && !cfg.only_tools.contains(name) {
+        anyhow::bail!("replay refused step {step_num}: tool '{name}' is excluded by --only");
+    }
+    if cfg.exclude_tools.contains(name) {
+        anyhow::bail!("replay refused step {step_num}: tool '{name}' is excluded by --exclude");
+    }
+    if !active_tools.iter().any(|t| t.name == *name)
+        && discovery.tools.iter().any(|t| t.name == *name)
+    {
+        anyhow::bail!("replay refused step {step_num}: tool '{name}' is excluded by tool filters");
+    }
+    Ok(())
+}
+
+fn validate_replay_spec_requirements(expected_property: &str, spec: &CompiledSpec) -> Result<()> {
+    let missing = if expected_property.starts_with("rule:") {
+        spec.rules.is_empty()
+    } else if expected_property.starts_with("transition:") {
+        spec.transitions.is_empty()
+    } else if expected_property.starts_with("probe:") {
+        spec.probes.is_empty()
+    } else if expected_property.starts_with("init:") {
+        spec.init.is_empty()
+    } else {
+        false
+    };
+    if missing {
+        anyhow::bail!(
+            "trace expects violation '{expected_property}' from a custom spec, but no matching --rules / --spec was loaded"
+        );
+    }
+    Ok(())
+}
+
+fn validate_replay_spec_tool_filters(spec: &CompiledSpec, cfg: &RunConfig) -> Result<()> {
+    for step in &spec.init {
+        if !cfg.only_tools.is_empty() && !cfg.only_tools.contains(&step.tool) {
+            anyhow::bail!(
+                "replay refused init '{}': tool '{}' is excluded by --only",
+                step.name,
+                step.tool
+            );
+        }
+        if cfg.exclude_tools.contains(&step.tool) {
+            anyhow::bail!(
+                "replay refused init '{}': tool '{}' is excluded by --exclude",
+                step.name,
+                step.tool
+            );
+        }
+    }
+    for probe in &spec.probes {
+        if matches!(probe.after, CompiledProbeAfter::Never) {
+            continue;
+        }
+        if !cfg.only_tools.is_empty() && !cfg.only_tools.contains(&probe.tool) {
+            anyhow::bail!(
+                "replay refused probe '{}': tool '{}' is excluded by --only",
+                probe.name,
+                probe.tool
+            );
+        }
+        if cfg.exclude_tools.contains(&probe.tool) {
+            anyhow::bail!(
+                "replay refused probe '{}': tool '{}' is excluded by --exclude",
+                probe.name,
+                probe.tool
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Replay a previously saved counterexample trace and verify whether it reproduces
+/// the exact violation recorded in the trace.
+pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<ReplayOutcome> {
     let compiled_spec = cfg.rules.compile()?;
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("failed reading trace {}", path.display()))?;
     let saved: SavedTrace = serde_json::from_str(&raw)
         .with_context(|| format!("failed parsing trace JSON {}", path.display()))?;
 
+    validate_replay_spec_requirements(&saved.violation.property, &compiled_spec)?;
+    validate_replay_spec_tool_filters(&compiled_spec, cfg)?;
+
     let mut client = McpClient::connect(&cfg.target, cfg.timeout).await?;
     let (discovery, _) = client.initialize_and_discover().await?;
     if cfg.read_only {
         validate_read_only_spec(&compiled_spec, &discovery)?;
     }
+    let active_tools = filter_tools(&discovery.tools, cfg);
+
+    // Refuse any step that violates active tool filters before executing anything.
+    for (idx, orig_action) in saved.actions.iter().enumerate() {
+        if let Err(err) =
+            check_replay_tool_allowed(orig_action, idx + 1, &discovery, &active_tools, cfg)
+        {
+            client.close().await;
+            return Err(err);
+        }
+    }
+
     let mut engine = SpecEngine::new(compiled_spec);
     let mut subs: Vec<(Value, Value)> = Vec::new();
+    let mut unresolved: Vec<Value> = Vec::new();
+    let mut used_unresolved: Vec<String> = Vec::new();
+    let expected_property = saved.violation.property.clone();
 
     let init_res = run_init_hooks(&mut client, &mut engine, &discovery, None, None, cfg).await;
     if let Some((v, _)) = init_res.failure {
         client.close().await;
-        return Ok(Some((0, v)));
+        return if v.property == expected_property {
+            Ok(ReplayOutcome::Reproduced {
+                step: 0,
+                violation: v,
+            })
+        } else {
+            Ok(ReplayOutcome::Mismatch {
+                step: 0,
+                expected_property,
+                actual: v,
+            })
+        };
     }
-    for (orig_bindings, live_bindings) in saved.init_produced.iter().zip(init_res.produced.iter()) {
-        extend_substitutions(&mut subs, orig_bindings, live_bindings);
+    for (idx, orig_bindings) in saved.init_produced.iter().enumerate() {
+        let live_bindings = init_res.produced.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+        extend_substitutions_tracked(&mut subs, &mut unresolved, orig_bindings, live_bindings);
     }
 
     let step_rt = StepRuntime {
@@ -1055,6 +1258,18 @@ pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<Option<(usize,
     };
     for (idx, orig_action) in saved.actions.iter().enumerate() {
         let action = apply_substitutions(orig_action, &subs);
+        if !unresolved.is_empty() {
+            let params = action.params();
+            for val in &unresolved {
+                let already_remapped = subs.iter().any(|(orig, _)| orig == val);
+                if !already_remapped && value_contains_target(&params, val) {
+                    let s = val.to_string();
+                    if !used_unresolved.contains(&s) {
+                        used_unresolved.push(s);
+                    }
+                }
+            }
+        }
         let outcome = client.execute(&action).await;
         if cfg.verbose {
             eprintln!("  [replay {}] {}", idx + 1, action.short_label());
@@ -1068,20 +1283,40 @@ pub async fn replay_trace(cfg: &RunConfig, path: &Path) -> Result<Option<(usize,
             idx + 1,
         )
         .await;
-        if let Err((violations, _)) = eval
-            && let Some(v) = violations.into_iter().next()
-        {
-            client.close().await;
-            return Ok(Some((idx + 1, v)));
+        if let Err((violations, _)) = eval {
+            if let Some(matched) = violations
+                .iter()
+                .find(|v| v.property == expected_property)
+                .cloned()
+            {
+                client.close().await;
+                return Ok(ReplayOutcome::Reproduced {
+                    step: idx + 1,
+                    violation: matched,
+                });
+            }
+            if let Some(other) = violations.into_iter().next() {
+                client.close().await;
+                return Ok(ReplayOutcome::Mismatch {
+                    step: idx + 1,
+                    expected_property,
+                    actual: other,
+                });
+            }
         }
         if let Some(orig_bindings) = saved.step_produced.get(idx) {
             let live_bindings = extract_response_bindings(&outcome);
-            extend_substitutions(&mut subs, orig_bindings, &live_bindings);
+            extend_substitutions_tracked(&mut subs, &mut unresolved, orig_bindings, &live_bindings);
         }
     }
 
     client.close().await;
-    Ok(None)
+    if !used_unresolved.is_empty() {
+        return Ok(ReplayOutcome::Unreliable {
+            unresolved_values: used_unresolved,
+        });
+    }
+    Ok(ReplayOutcome::Passed)
 }
 
 pub fn save_trace(path: &Path, trace: &SavedTrace) -> Result<()> {

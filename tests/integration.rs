@@ -1,7 +1,7 @@
 // Copyright 2026 Economico, LLC
 // SPDX-License-Identifier: MIT
 
-use blofeld::explorer::{RunConfig, SavedTrace, explore, replay_trace, save_trace};
+use blofeld::explorer::{ReplayOutcome, RunConfig, SavedTrace, explore, replay_trace, save_trace};
 use blofeld::mcp::Target;
 use blofeld::properties::{Rule, RuleSet};
 use serde_json::{Value, json};
@@ -490,7 +490,9 @@ async fn discovers_and_shrinks_three_step_stateful_bug() {
 
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replayed trace should reproduce violation");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replayed trace should reproduce violation, got {replayed:?}");
+    };
     assert_eq!(step, 3);
     assert_eq!(v.property, "no_http_5xx");
 }
