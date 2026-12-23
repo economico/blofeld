@@ -1,7 +1,7 @@
 // Copyright 2026 Economico, LLC
 // SPDX-License-Identifier: MIT
 
-use blofeld::explorer::{RunConfig, SavedTrace, explore, replay_trace, save_trace};
+use blofeld::explorer::{ReplayOutcome, RunConfig, SavedTrace, explore, replay_trace, save_trace};
 use blofeld::mcp::{Action, Discovery, InputKind, RpcOutcome, Target};
 use blofeld::properties::{RuleSet, check_step};
 use blofeld::spec::{SpecEngine, StatePath, cel_to_json, json_to_cel, normalize_outcome_res};
@@ -688,7 +688,9 @@ init:
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay should reproduce init failure");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay should reproduce init failure, got {replayed:?}");
+    };
     assert_eq!(step, 0);
     assert_eq!(v.property, "init:expect-prepopulated");
 }
@@ -720,7 +722,9 @@ async fn stateful_rule_catches_delete_locked_shrinks_and_replays() {
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay should reproduce stateful rule violation");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay should reproduce stateful rule violation, got {replayed:?}");
+    };
     assert_eq!(step, 3);
     assert_eq!(v.property, "rule:locked-item-cannot-be-deleted");
 }
@@ -749,7 +753,9 @@ async fn probe_catches_ghost_delete_shrinks_to_two_steps_and_replays() {
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay should reproduce probe violation");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay should reproduce probe violation, got {replayed:?}");
+    };
     assert_eq!(step, 2);
     assert_eq!(v.property, "probe:list-matches-model");
 }
@@ -1166,7 +1172,9 @@ async fn stateful_spec_transitions_and_probe_over_sse_transport() {
     .unwrap();
     let replayed = replay_trace(&buggy_cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay over SSE should reproduce probe violation");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay over SSE should reproduce probe violation, got {replayed:?}");
+    };
     assert_eq!(step, 2);
     assert_eq!(v.property, "probe:list-matches-model");
 

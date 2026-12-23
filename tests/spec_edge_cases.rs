@@ -1,7 +1,7 @@
 // Copyright 2026 Economico, LLC
 // SPDX-License-Identifier: MIT
 
-use blofeld::explorer::{RunConfig, SavedTrace, explore, replay_trace, save_trace};
+use blofeld::explorer::{ReplayOutcome, RunConfig, SavedTrace, explore, replay_trace, save_trace};
 use blofeld::mcp::{Action, InputKind, RpcOutcome, Target, ToolDef};
 use blofeld::properties::RuleSet;
 use blofeld::schema::ValuePool;
@@ -622,7 +622,9 @@ actions_only: true
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay must remap fresh per-session UUIDs and reproduce bug");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay must remap fresh per-session UUIDs and reproduce bug, got {replayed:?}");
+    };
     assert_eq!(step, 3);
     assert_eq!(v.property, "rule:no-delete-locked");
 }
@@ -965,7 +967,9 @@ actions_only: true
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("replay must remap init-seeded per-session UUID");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("replay must remap init-seeded per-session UUID, got {replayed:?}");
+    };
     assert_eq!(step, 2);
     assert_eq!(v.property, "rule:no-delete-locked");
 }
@@ -1085,7 +1089,9 @@ actions_only: true
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("stdio replay should reproduce probe violation");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("stdio replay should reproduce probe violation, got {replayed:?}");
+    };
     assert_eq!(step, 2);
     assert_eq!(v.property, "probe:count-matches");
 }
@@ -1196,7 +1202,9 @@ rules:
     save_trace(&tmp, &SavedTrace::from_failure(cfg.target.clone(), &fail)).unwrap();
     let replayed = replay_trace(&cfg, &tmp).await.unwrap();
     let _ = std::fs::remove_file(&tmp);
-    let (step, v) = replayed.expect("adversarial counterexample must replay deterministically");
+    let ReplayOutcome::Reproduced { step, violation: v } = replayed else {
+        panic!("adversarial counterexample must replay deterministically, got {replayed:?}");
+    };
     assert_eq!(step, 3);
     assert_eq!(v.property, "rule:no-delete-locked");
 }

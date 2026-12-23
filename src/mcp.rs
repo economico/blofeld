@@ -29,12 +29,110 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
     "proxy-authorization",
     "cookie",
+    "set-cookie",
     "x-api-key",
     "api-key",
 ];
 
+fn is_sensitive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+        || lower.contains("auth")
+        || lower.contains("cookie")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("key")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("credential")
+        || lower.contains("session")
+        || lower.contains("bearer")
+        || lower.contains("jwt")
+}
+
+fn is_sensitive_query_param(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    is_sensitive_name(&lower)
+        || lower == "code"
+        || lower.ends_with("_code")
+        || lower == "sig"
+        || lower == "signature"
+}
+
+fn redact_url(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("<REDACTED>"));
+    }
+    if parsed.query().is_some() {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| {
+                if is_sensitive_query_param(&k) {
+                    (k.into_owned(), "<REDACTED>".to_string())
+                } else {
+                    (k.into_owned(), v.into_owned())
+                }
+            })
+            .collect();
+        parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    parsed.to_string()
+}
+
+fn redact_stdio_command(command: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(command.len());
+    let mut redact_next = false;
+    let mut next_is_header = false;
+
+    for arg in command {
+        if redact_next {
+            out.push("<REDACTED>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if next_is_header {
+            next_is_header = false;
+            if let Some((k, _)) = arg.split_once(':').or_else(|| arg.split_once('=')) {
+                if is_sensitive_name(k.trim()) {
+                    out.push(format!("{}: <REDACTED>", k.trim()));
+                    continue;
+                }
+            }
+            out.push(arg.clone());
+            continue;
+        }
+
+        if let Some((lhs, _rhs)) = arg.split_once('=') {
+            let key = lhs.trim_start_matches('-');
+            if is_sensitive_name(key) {
+                out.push(format!("{lhs}=<REDACTED>"));
+                continue;
+            }
+        }
+
+        if arg == "-H" || arg == "--header" {
+            next_is_header = true;
+            out.push(arg.clone());
+            continue;
+        }
+
+        if arg.starts_with('-') && is_sensitive_name(arg.trim_start_matches('-')) {
+            redact_next = true;
+            out.push(arg.clone());
+            continue;
+        }
+
+        out.push(arg.clone());
+    }
+    out
+}
+
 impl Target {
-    /// Return a copy safe to persist in trace files, with sensitive header values redacted.
+    /// Return a copy safe to persist in trace files, with sensitive headers,
+    /// URL credentials/query parameters, and stdio secret arguments redacted.
     pub fn redacted(&self) -> Self {
         match self {
             Self::Http {
@@ -42,15 +140,11 @@ impl Target {
                 headers,
                 insecure,
             } => Self::Http {
-                url: url.clone(),
+                url: redact_url(url),
                 headers: headers
                     .iter()
                     .map(|(k, v)| {
-                        let lower = k.to_ascii_lowercase();
-                        if SENSITIVE_HEADERS.contains(&lower.as_str())
-                            || lower.contains("token")
-                            || lower.contains("secret")
-                        {
+                        if is_sensitive_name(k) {
                             (k.clone(), "<REDACTED>".to_string())
                         } else {
                             (k.clone(), v.clone())
@@ -60,7 +154,7 @@ impl Target {
                 insecure: *insecure,
             },
             Self::Stdio { command } => Self::Stdio {
-                command: command.clone(),
+                command: redact_stdio_command(command),
             },
         }
     }
@@ -750,6 +844,102 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max])
+        let mut cut = max;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}…", &s[..cut])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_cuts_on_utf8_char_boundary() {
+        // Each 'é' is 2 bytes (0xC3 0xA9); cutting at byte 3 lands inside the second 'é'.
+        let s = "aééé";
+        let out = truncate(s, 4);
+        assert_eq!(out, "aé…");
+
+        // 4-byte emoji at the cut boundary
+        let emoji = "hi🦀world";
+        let out_emoji = truncate(emoji, 4);
+        assert_eq!(out_emoji, "hi…");
+    }
+
+    #[test]
+    fn target_redacted_strips_url_query_secrets_userinfo_headers_and_stdio_secrets() {
+        let http = Target::Http {
+            url: "https://alice:hunter2@example.com/mcp?token=tok123&api_key=k456&code=c789&secret=s000&mode=fast".to_string(),
+            headers: vec![
+                ("Authorization".to_string(), "Bearer abc".to_string()),
+                ("X-Session-Id".to_string(), "sess-1".to_string()),
+                ("X-Custom-Key".to_string(), "key-1".to_string()),
+                ("X-Safe".to_string(), "ok".to_string()),
+            ],
+            insecure: false,
+        };
+        let redacted_http = http.redacted();
+        match redacted_http {
+            Target::Http { url, headers, .. } => {
+                assert!(!url.contains("hunter2"), "url userinfo leaked: {url}");
+                assert!(!url.contains("tok123"), "url token leaked: {url}");
+                assert!(!url.contains("k456"), "url api_key leaked: {url}");
+                assert!(!url.contains("c789"), "url code leaked: {url}");
+                assert!(!url.contains("s000"), "url secret leaked: {url}");
+                assert!(url.contains("mode=fast"), "safe query param lost: {url}");
+                let hdr_map: std::collections::HashMap<_, _> = headers.into_iter().collect();
+                assert_eq!(
+                    hdr_map.get("Authorization").map(String::as_str),
+                    Some("<REDACTED>")
+                );
+                assert_eq!(
+                    hdr_map.get("X-Session-Id").map(String::as_str),
+                    Some("<REDACTED>")
+                );
+                assert_eq!(
+                    hdr_map.get("X-Custom-Key").map(String::as_str),
+                    Some("<REDACTED>")
+                );
+                assert_eq!(hdr_map.get("X-Safe").map(String::as_str), Some("ok"));
+            }
+            _ => panic!("expected Http"),
+        }
+
+        let stdio = Target::Stdio {
+            command: vec![
+                "my-server".to_string(),
+                "--token".to_string(),
+                "secret-tok".to_string(),
+                "--api-key=secret-key".to_string(),
+                "API_SECRET=topsecret".to_string(),
+                "--port".to_string(),
+                "8080".to_string(),
+            ],
+        };
+        match stdio.redacted() {
+            Target::Stdio { command } => {
+                let joined = command.join(" ");
+                assert!(
+                    !joined.contains("secret-tok"),
+                    "stdio --token leaked: {joined}"
+                );
+                assert!(
+                    !joined.contains("secret-key"),
+                    "stdio --api-key leaked: {joined}"
+                );
+                assert!(
+                    !joined.contains("topsecret"),
+                    "stdio API_SECRET leaked: {joined}"
+                );
+                assert!(
+                    joined.contains("--port 8080"),
+                    "safe stdio arg lost: {joined}"
+                );
+            }
+            _ => panic!("expected Stdio"),
+        }
     }
 }
